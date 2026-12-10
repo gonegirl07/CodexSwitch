@@ -39,6 +39,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.ids = ['a' * 32, 'b' * 32]
         self.calls, self.paths, self.upstream_headers, self.remaining, self.reject, self.fail_stream = [], [], [], {self.ids[0]: 80, self.ids[1]: 70}, set(), False
         self.empty_completed = False
+        self.model_requests = []
         self.image_completed = False
         self.single_window_seconds = {}
         self.missing_content_type = False
@@ -92,6 +93,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                     'reset_at': time.time()+3600}, 'secondary_window': None}})
             return web.json_response({'rate_limit': {'primary_window': {'used_percent': 100-self.remaining[identity], 'limit_window_seconds': 18000, 'reset_at': time.time()+3600}, 'secondary_window': {'used_percent': 20, 'limit_window_seconds': 604800, 'reset_at': time.time()+7200}}})
         if request.path == '/codex/models':
+            self.model_requests.append(request.query.get('client_version'))
             return web.json_response({'models': [{'slug': 'native-test', 'input_modalities': ['text', 'image'], 'context_window': 100000}]})
         if request.headers.get('Upgrade', '').lower() == 'websocket':
             ws = web.WebSocketResponse()
@@ -254,7 +256,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                                           json={'model': 'gpt-image-1', 'prompt': 'A square'})
         await response.read()
         headers = self.upstream_headers[-1]
-        self.assertEqual(headers['User-Agent'], 'codex_cli_rs/0.153.4')
+        self.assertEqual(headers['User-Agent'], 'codex_cli_rs/0.175.0')
         self.assertEqual(headers['originator'], 'codex_cli_rs')
         self.assertEqual(headers['Accept'], 'application/json')
         self.assertIsNone(headers['OpenAI-Beta'])
@@ -349,6 +351,11 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             data = await response.json()
             self.assertEqual(data['data'][0]['id'], 'native-test')
             self.assertEqual(data['models'][0]['context_window'], 100000)
+        self.assertEqual(self.model_requests, ['0.175.0'])
+        async with self.client.get(self.servers[0].make_url('/v1/models'), headers=self.headers(),
+                                   params={'client_version': '0.167.0'}) as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.model_requests[-1], '0.167.0')
         async with self.client.get(self.servers[0].make_url('/v1/../../auth.json'), headers=self.headers()) as response:
             self.assertEqual(response.status, 404)
 
@@ -364,11 +371,24 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('gpt-image-2.5-sunburst', ids)
         self.assertIn('gpt-image-2.5-flare', ids)
         self.assertNotIn('gpt-image-2.5', ids)
-        raw = {model.get('slug'): model for model in data['models']}
-        self.assertEqual(raw['gpt-image-2.5-sunburst']['output_modalities'], ['image'])
-        self.assertEqual(raw['gpt-image-2.5-sunburst']['experimental_supported_tools'], ['image_generation'])
-        self.assertEqual(raw['gpt-image-2.5-sunburst']['display_name'], 'gpt-image-2.5-sunburst')
+        slugs = [model.get('slug') for model in data['models']]
+        self.assertEqual(slugs, ['native-test'])
         self.assertTrue(all(isinstance(model.get('display_name'), str) and model['display_name'] for model in data['models']))
+
+    async def test_models_keeps_incomplete_image_stubs_out_of_native_catalog(self):
+        self.config['pools'][1]['image_model'] = 'native-test'
+        pools.save_config(self.root, self.config)
+        async with self.client.get(self.servers[1].make_url('/v1/models'), headers=self.headers(1)) as response:
+            data = await response.json()
+        ids = [model['id'] for model in data['data']]
+        slugs = [model.get('slug') for model in data['models']]
+        self.assertIn('gpt-image-1', ids)
+        self.assertIn('gpt-image-2.5-sunburst', ids)
+        self.assertNotIn('gpt-image-1', slugs)
+        self.assertNotIn('gpt-image-2', slugs)
+        self.assertNotIn('gpt-image-2.5-sunburst', slugs)
+        self.assertNotIn('gpt-image-2.5-flare', slugs)
+        self.assertEqual(slugs, ['native-test'])
 
     async def test_models_hides_image_compat_models_without_bridge_model(self):
         self.config['pools'][1]['image_model'] = ''
@@ -418,6 +438,78 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('partial', await response.text())
         self.assertEqual(len(self.calls), 1)
         self.assertEqual(self.service.inflight_by_pool, {'0': {}, '1': {}})
+
+    def _invalidate_login(self, identity):
+        path = self.root / 'profiles' / identity / 'auth.json'
+        payload = json.loads(path.read_bytes())
+        payload['tokens']['access_token'] = ''
+        hub.atomic_write(path, json.dumps(payload).encode())
+        self.service.usage.pop(identity, None)
+
+    def _restore_login(self, identity):
+        path = self.root / 'profiles' / identity / 'auth.json'
+        credential = auth(identity + '@example.com')
+        credential['tokens']['account_id'] = identity
+        hub.atomic_write(path, json.dumps(credential).encode())
+        self.service.usage.pop(identity, None)
+        self.service.cooldowns.pop(identity, None)
+        self.service.errors.pop(identity, None)
+
+    async def test_replaced_auth_drops_stale_login_error_inside_cooldown(self):
+        self._invalidate_login(self.ids[0])
+        async with await self.post() as response:
+            self.assertEqual(response.status, 200)
+        self.assertIn('login_required', self.service.errors[self.ids[0]])
+        self.assertGreater(self.service.cooldowns.get(self.ids[0], 0), time.time())
+        credential = auth(self.ids[0] + '@example.com')
+        credential['tokens']['account_id'] = self.ids[0]
+        hub.atomic_write(self.root / 'profiles' / self.ids[0] / 'auth.json', json.dumps(credential).encode())
+        self.service.usage.pop(self.ids[0], None)
+        self.service.write_status()
+        self.assertNotIn(self.ids[0], self.service.errors)
+        self.assertLessEqual(self.service.cooldowns.get(self.ids[0], 0), time.time())
+        status = json.loads((self.root / 'pool-status.json').read_bytes())
+        self.assertNotIn(self.ids[0], status['errors'])
+        self.service.current.pop(0, None)
+        async with await self.post() as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.calls[-1][0], self.ids[0])
+
+    async def test_fresh_select_skips_member_that_needs_login(self):
+        self._invalidate_login(self.ids[0])
+        async with await self.post() as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.calls[0][0], self.ids[1])
+
+    async def test_sticky_current_login_required_rotates(self):
+        async with await self.post() as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.service.current[0], self.ids[0])
+        self._invalidate_login(self.ids[0])
+        async with await self.post() as response:
+            self.assertEqual(response.status, 200)
+        self.assertEqual(self.service.current[0], self.ids[1])
+        self.assertEqual([identity for identity, _ in self.calls], [self.ids[0], self.ids[1]])
+        self.assertIn('login_required', self.service.errors[self.ids[0]])
+
+    async def test_websocket_login_required_rotates_and_keeps_socket(self):
+        async with self.client.ws_connect(self.servers[0].make_url('/v1/responses'), headers=self.headers()) as ws:
+            await ws.send_json({'type': 'response.create', 'model': 'native-test', 'input': 'hi'})
+            self.assertEqual((await ws.receive_json(timeout=5))['type'], 'response.completed')
+            self._invalidate_login(self.ids[0])
+            await ws.send_json({'type': 'response.create', 'model': 'native-test', 'input': 'again'})
+            self.assertEqual((await ws.receive_json(timeout=5))['type'], 'response.completed')
+            self.assertFalse(ws.closed)
+            self.assertEqual(self.service.current[0], self.ids[1])
+        self.assertEqual([identity for identity, _ in self.calls], [self.ids[0], self.ids[1]])
+
+    async def test_pinned_login_required_asks_for_full_context(self):
+        async with await self.post() as response:
+            reference = (await response.json())['id']
+        self._invalidate_login(self.ids[0])
+        async with await self.post(previous_response_id=reference) as response:
+            self.assertEqual(response.status, 409)
+            self.assertEqual((await response.json())['error']['code'], 'previous_response_not_found')
 
     async def test_previous_response_stays_on_account_or_requires_full_context(self):
         async with await self.post() as response:

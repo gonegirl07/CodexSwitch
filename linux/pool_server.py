@@ -23,6 +23,8 @@ from pools import PoolError
 MAX_BODY = 64 * 1024 * 1024
 UPSTREAM = 'https://chatgpt.com/backend-api'
 TOKEN_URL = 'https://auth.openai.com/oauth/token'
+CODEX_CLI_VERSION = '0.175.0'
+CODEX_USER_AGENT = f'codex_cli_rs/{CODEX_CLI_VERSION}'
 
 
 def error_body(error):
@@ -68,6 +70,7 @@ class PoolService:
         self.upstream, self.token_url = upstream.rstrip('/'), token_url
         self.config = pools.load_config(self.root)
         self.usage, self.cooldowns, self.errors, self.current = {}, {}, {}, {}
+        self.error_auth = {}
         self.account_locks, self.pool_locks = {}, []
         self.references = OrderedDict()
         self.inflight = {}
@@ -140,7 +143,7 @@ class PoolService:
                     'ChatGPT-Account-Id': tokens['account_id']}
 
     async def headers(self, identity, incoming=None):
-        headers = {'User-Agent': 'codex_cli_rs/0.153.4', 'originator': 'codex_cli_rs',
+        headers = {'User-Agent': CODEX_USER_AGENT, 'originator': 'codex_cli_rs',
                    'Accept': 'text/event-stream', 'Content-Type': 'application/json',
                    'OpenAI-Beta': 'responses=experimental'}
         for key, value in (incoming or {}).items():
@@ -153,7 +156,7 @@ class PoolService:
     async def image_headers(self, identity, incoming=None):
         headers = await self.headers(identity, incoming)
         headers['Accept'] = 'application/json'
-        headers['User-Agent'] = 'codex_cli_rs/0.153.4'
+        headers['User-Agent'] = CODEX_USER_AGENT
         headers['originator'] = 'codex_cli_rs'
         headers.pop('OpenAI-Beta', None)
         return headers
@@ -175,13 +178,37 @@ class PoolService:
                 self.errors.pop(identity, None)
                 return
 
+    def auth_stamp(self, identity):
+        path = self.root / 'profiles' / identity / 'auth.json'
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
+
+    def drop_replaced_logins(self):
+        # Hub can replace auth.json while this process still remembers the 401
+        # and the 15s cooldown. Drop both once the file changes so the account
+        # is eligible again and Hub does not see a stale login_required.
+        for identity, message in list(self.errors.items()):
+            if 'login_required' not in message:
+                continue
+            stamp = self.error_auth.get(identity)
+            if stamp is None or self.auth_stamp(identity) == stamp:
+                continue
+            self.errors.pop(identity, None)
+            self.error_auth.pop(identity, None)
+            self.cooldowns.pop(identity, None)
+
     async def select(self, index, excluded=None, pinned=None):
+        self.drop_replaced_logins()
         self.config = pools.load_config(self.root)
         self.ensure_pool_runtime()
         async with self.pool_locks[index]:
             self.config = pools.load_config(self.root)
             self.ensure_pool_runtime()
             policy = self.config['pools'][index]
+            sticky = pinned or self.current.get(index)
             members = pools.ranked_members(policy, self.account_priorities(), self.current.get(index))
             if pinned:
                 members = [pinned] if pinned in members else []
@@ -196,7 +223,22 @@ class PoolService:
                         self.write_status()
                         return identity
                     self.errors[identity] = 'At quota threshold, or required window unavailable.'
-                except (PoolError, ClientError, OSError, ValueError, KeyError, asyncio.TimeoutError):
+                except PoolError as error:
+                    login = error.code == 'login_required'
+                    self.errors[identity] = ('401 · login_required — Pool member needs a ChatGPT login.'
+                                             if login else 'Quota/authentication check failed; retry after 15 seconds.')
+                    if login:
+                        self.error_auth[identity] = self.auth_stamp(identity)
+                    else:
+                        self.error_auth.pop(identity, None)
+                    if login and identity == self.current.get(index):
+                        self.current.pop(index, None)
+                    if login and pinned and identity == sticky:
+                        self.write_status()
+                        raise PoolError(409, 'previous_response_not_found',
+                                        'The previous account cannot continue. Resend full input without previous_response_id to allow rotation.')
+                    self.cooldowns[identity] = time.time() + 15
+                except (ClientError, OSError, ValueError, KeyError, asyncio.TimeoutError):
                     self.errors[identity] = 'Quota/authentication check failed; retry after 15 seconds.'
                     self.cooldowns[identity] = time.time() + 15
             self.write_status()
@@ -205,6 +247,7 @@ class PoolService:
             raise PoolError(429, 'pool_exhausted', 'No pool member has verified quota above both configured thresholds. Check Hub or wait for reset.')
 
     def write_status(self):
+        self.drop_replaced_logins()
         hub.atomic_write(self.root / 'pool-status.json', json.dumps({
             'pid': os.getpid(), 'started_at': self.started_at, 'updated_at': time.time(),
             'current': {str(k): v for k, v in self.current.items()}, 'usage': self.usage,
@@ -355,23 +398,24 @@ class PoolService:
             return web.json_response({'status': 'ok', 'pool': f'pool-{index+1}', 'pid': os.getpid()})
         if path == '/models' and request.method == 'GET':
             identity = await self.select(index)
-            async with self.client.get(self.upstream + '/codex/models', params={'client_version': request.query.get('client_version', '0.153.4')}, headers=await self.headers(identity, request.headers), allow_redirects=False) as upstream:
+            version = request.query.get('client_version', CODEX_CLI_VERSION)
+            async with self.client.get(self.upstream + '/codex/models', params={'client_version': version}, headers=await self.headers(identity, request.headers), allow_redirects=False) as upstream:
                 if upstream.status != 200:
                     raise PoolError(upstream.status, 'models_unavailable', 'Account model catalog could not be loaded.')
                 data = json.loads(await read_limited(upstream))
             policy = pools.load_config(self.root)['pools'][index]
+            extras = []
             if policy.get('image_model'):
                 from pool_compat import IMAGE_COMPAT_MODELS
                 existing = {m.get('slug') or m.get('id') for m in data.get('models', []) if isinstance(m, dict)}
-                extras = [{'slug': model, 'display_name': model, 'input_modalities': ['text', 'image'], 'output_modalities': ['image'],
-                           'experimental_supported_tools': ['image_generation']}
-                          for model in IMAGE_COMPAT_MODELS if model not in existing]
-                data['models'] = (data.get('models') or []) + extras
+                extras = [model for model in IMAGE_COMPAT_MODELS if model not in existing]
             for model in data.get('models') or []:
                 if isinstance(model, dict) and not (isinstance(model.get('display_name'), str) and model['display_name'].strip()):
                     model['display_name'] = str(model.get('slug') or model.get('id') or 'model')
             data['object'] = 'list'
-            data['data'] = [{'id': m.get('slug') or m.get('id'), 'object': 'model', 'created': 0, 'owned_by': 'openai'} for m in data.get('models', [])]
+            data['data'] = [{'id': m.get('slug') or m.get('id'), 'object': 'model', 'created': 0, 'owned_by': 'openai'}
+                            for m in data.get('models', [])] + [
+                {'id': model, 'object': 'model', 'created': 0, 'owned_by': 'openai'} for model in extras]
             return web.json_response(data)
         if path in ('/responses', '/responses/lite') and request.method == 'GET' and request.headers.get('Upgrade', '').lower() == 'websocket':
             return await self.websocket(index, request, path)
@@ -577,23 +621,33 @@ class PoolService:
                     raise PoolError(400, 'invalid_request', 'Expected response.create.')
                 pinned = self.pinned(index, body)
                 excluded = set()
-                while True:
-                    selected = await self.select(index, excluded, pinned=pinned)
-                    if identity != selected or upstream is None or upstream.closed:
-                        if upstream:
-                            await upstream.close()
-                        identity = selected
-                        headers = await self.headers(identity, request.headers)
-                        headers['OpenAI-Beta'] = request.headers.get('OpenAI-Beta', 'responses_websockets=2026-02-06')
-                        try:
-                            upstream = await self.client.ws_connect(self.upstream + '/codex' + path, headers=headers, max_msg_size=MAX_BODY, heartbeat=30)
-                        except WSServerHandshakeError as error:
-                            if error.status == 429:
-                                self.mark_limited(identity, error.headers)
-                                excluded.add(identity)
-                                continue
-                            raise
-                    break
+                try:
+                    while True:
+                        selected = await self.select(index, excluded, pinned=pinned)
+                        if identity != selected or upstream is None or upstream.closed:
+                            if upstream:
+                                await upstream.close()
+                            identity = selected
+                            headers = await self.headers(identity, request.headers)
+                            headers['OpenAI-Beta'] = request.headers.get('OpenAI-Beta', 'responses_websockets=2026-02-06')
+                            try:
+                                upstream = await self.client.ws_connect(self.upstream + '/codex' + path, headers=headers, max_msg_size=MAX_BODY, heartbeat=30)
+                            except WSServerHandshakeError as error:
+                                if error.status == 429:
+                                    self.mark_limited(identity, error.headers)
+                                    excluded.add(identity)
+                                    continue
+                                raise
+                        break
+                except PoolError as error:
+                    if error.code != 'login_required':
+                        raise
+                    if upstream:
+                        await upstream.close()
+                        upstream = None
+                    if not downstream.closed:
+                        await downstream.send_json({'type': 'error', **error_body(error)})
+                    continue
                 body = dict(body, store=False)
                 body.setdefault('instructions', 'You are a helpful assistant.')
                 await upstream.send_json(body)

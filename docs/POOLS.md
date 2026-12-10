@@ -11,9 +11,14 @@ account nếu bạn chủ động thêm vào nhiều pool. Bấm **Save pools**,
 **Copy local URL**, **Copy LAN URL**, **Copy API key**, **Client configs…** cung cấp thông
 tin kết nối; không dùng token đăng nhập ChatGPT làm API key của client.
 
-Hai bên danh sách đều có **Search email** và tab **All / Plus / Free / Other**.
+Hai bên danh sách đều có **Search email**, tab **All / Plus / Free / Other**, và ô **Pool**.
 Tìm không phân biệt hoa/thường, kết hợp với tab gói; Other gồm Pro, Business,
-Unknown và các gói khác. Số `12/100 accounts` là số khớp bộ lọc / tổng số bên đó.
+Unknown và các gói khác. Ô Pool có **Any**, **Not in a pool**, và từng **Pool N**.
+Cột Available mặc định **Not in a pool** để không kéo account đã nằm ở pool khác;
+cột In this pool mặc định **Any**. Chọn **Any** hoặc đúng **Pool N** khi muốn dùng
+chung một account cho nhiều pool. Dòng account ghi pool đang thuộc, ví dụ
+`email  [Plus] · Pool 1, Pool 3`. Lọc tính cả thành viên vừa Add/Remove chưa bấm
+**Save pools**. Số `12/100 accounts` là số khớp bộ lọc / tổng số bên đó.
 Chọn nhiều dòng để Add/Remove; chỉ dòng đang hiển thị và được chọn bị tác động.
 Đổi bộ lọc bỏ lựa chọn bị ẩn, tránh thêm/gỡ nhầm. Bộ lọc độc lập giữa hai bên,
 từng pool và được giữ sau thao tác; thay đổi trong cửa sổ này vẫn cần **Save pools**.
@@ -24,8 +29,10 @@ còn % thì Remaining; 0%, không cửa sổ, hoặc stale/unusable thì Exhaust
 Nút **+** sau tab Pool cuối tạo pool mới và mở tab đó; **−** xóa pool đang mở
 (còn tối thiểu 2 pool; account vẫn ở Hub; cần restart API để bỏ port cũ). Từ tab
 Pool, **Add/Remove** mở hai cột như cửa sổ Pools: Available / In this pool, Search
-email, All/Plus/Free/Other, **Select all** (các dòng đang hiện sau filter), **Add →**
-và **← Remove**. Lưu ngay, không cần Save pools. Cửa sổ Pools có **Delete pool**
+email, All/Plus/Free/Other, ô **Pool** (Available mặc định **Not in a pool**),
+**Select all** (các dòng đang hiện sau filter), **Add →**
+và **← Remove**. Lưu ngay, không cần Save pools. Add/Remove thấy cả thành viên
+chưa lưu trong cửa sổ Pools. Cửa sổ Pools có **Delete pool**
 cạnh Create pool.
 Account có **priority** 0–4 trên cột riêng của tab Pool (mặc định 1, 0 dùng trước;
 cùng mức thì chọn ngẫu nhiên; sticky-current vẫn thắng khi còn đủ quota). Nếu Pools đang mở, các thay đổi chưa lưu ở account khác và các
@@ -119,7 +126,10 @@ interface; vẫn cần thử từ thiết bị LAN thực tế để kiểm tra 
   mặc định 5%; cấu hình cũ, API key và danh sách thành viên được giữ nguyên.
   Thời lượng không được cung cấp dùng ngưỡng other; dữ liệu thời lượng sai hoặc
   phần trăm/reset lỗi bị chặn. Quota GPT Reserve không thay thế quota Codex chính.
-- HTTP 429 trước khi trả output cho client: thử account kế tiếp. Không phát lại
+- HTTP 429 trước khi trả output cho client: thử account kế tiếp. Account đang dùng
+  cần login lại (`401 login_required`) cũng bị bỏ qua và xoay sang member còn hạn;
+  Hub hiện mã `401` trên thẻ và tự login nếu có `login.json`. `previous_response_id`
+  gắn account đã logout thì trả 409 để client gửi lại full input. Không phát lại
   request đã bắt đầu streaming để tránh chạy tool hoặc tính phí hai lần.
 - Hết account đủ điều kiện: trả HTTP 429 `pool_exhausted`. Chờ reset, chỉnh ngưỡng
   hoặc thêm account đã đăng nhập hợp lệ. Phone-verified vẫn cần hoàn tất OAuth.
@@ -150,7 +160,9 @@ vẫn dùng localhost cho Codex trên cùng máy. **Switch** trên thẻ account
 provider `openai` và auth.json account đó, kể cả sau khi đã dùng pool.
 
 Switch áp dụng root provider và provider của profile mặc định nếu có; giữ nguyên
-model đang chọn. Model đó phải được account/pool cấp quyền. Cờ dòng lệnh `-p`,
+model đang chọn. Hai key `model_provider` cùng ở root làm Codex báo
+`Key "model_provider" already exists`; Switch bỏ bản ghi trước, giữ bản cuối,
+rồi ghi lại một key. Model đó phải được account/pool cấp quyền. Cờ dòng lệnh `-p`,
 `-c`, hoặc cấu hình cấp project có thể ghi đè cấu hình người dùng; khi kiểm tra
 switch hãy mở phiên mới không kèm provider override.
 
@@ -185,6 +197,13 @@ giữ model ID, tools, reasoning, encrypted content và SSE event; có WebSocket
 `/responses/lite`, `/responses/compact`. `/models` lấy catalog thật từ account
 được chọn, không hardcode danh sách model. Quyền truy cập model vẫn phụ thuộc
 account và backend; không cam kết mọi account chạy được mọi model.
+
+`GET /v1/models` mặc định dùng `client_version=0.175.0`, khớp phiên bản Codex CLI
+mà CodexSwitch dùng để kiểm thử. Catalog có thể trả về `gpt-6-sol` (GPT-6-Sol)
+và `gpt-6.1-sol` (GPT-6.1-Sol) trên account được cấp quyền.
+Nếu client gửi `client_version`, pool giữ nguyên giá trị đó; phiên bản cũ có thể
+nhận danh sách ngắn hơn. Sau khi cập nhật mã server, restart API và làm mới danh
+sách model ở client.
 
 ## pi và OpenClaw
 
