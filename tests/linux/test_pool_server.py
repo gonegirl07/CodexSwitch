@@ -256,7 +256,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                                           json={'model': 'gpt-image-1', 'prompt': 'A square'})
         await response.read()
         headers = self.upstream_headers[-1]
-        self.assertEqual(headers['User-Agent'], 'codex_cli_rs/0.175.0')
+        self.assertEqual(headers['User-Agent'], 'codex_cli_rs/0.177.0')
         self.assertEqual(headers['originator'], 'codex_cli_rs')
         self.assertEqual(headers['Accept'], 'application/json')
         self.assertIsNone(headers['OpenAI-Beta'])
@@ -351,7 +351,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             data = await response.json()
             self.assertEqual(data['data'][0]['id'], 'native-test')
             self.assertEqual(data['models'][0]['context_window'], 100000)
-        self.assertEqual(self.model_requests, ['0.175.0'])
+        self.assertEqual(self.model_requests, ['0.177.0'])
         async with self.client.get(self.servers[0].make_url('/v1/models'), headers=self.headers(),
                                    params={'client_version': '0.167.0'}) as response:
             self.assertEqual(response.status, 200)

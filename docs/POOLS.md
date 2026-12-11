@@ -198,7 +198,7 @@ giữ model ID, tools, reasoning, encrypted content và SSE event; có WebSocket
 được chọn, không hardcode danh sách model. Quyền truy cập model vẫn phụ thuộc
 account và backend; không cam kết mọi account chạy được mọi model.
 
-`GET /v1/models` mặc định dùng `client_version=0.175.0`, khớp phiên bản Codex CLI
+`GET /v1/models` mặc định dùng `client_version=0.177.0`, khớp phiên bản Codex CLI
 mà CodexSwitch dùng để kiểm thử. Catalog có thể trả về `gpt-6-sol` (GPT-6-Sol)
 và `gpt-6.1-sol` (GPT-6.1-Sol) trên account được cấp quyền.
 Nếu client gửi `client_version`, pool giữ nguyên giá trị đó; phiên bản cũ có thể

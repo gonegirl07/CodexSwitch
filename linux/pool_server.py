@@ -23,7 +23,7 @@ from pools import PoolError
 MAX_BODY = 64 * 1024 * 1024
 UPSTREAM = 'https://chatgpt.com/backend-api'
 TOKEN_URL = 'https://auth.openai.com/oauth/token'
-CODEX_CLI_VERSION = '0.175.0'
+CODEX_CLI_VERSION = '0.177.0'
 CODEX_USER_AGENT = f'codex_cli_rs/{CODEX_CLI_VERSION}'
 
 
