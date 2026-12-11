@@ -56,6 +56,9 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             hub.atomic_write(profile / 'auth.json', json.dumps(credential).encode())
             accounts.append({'id': identity, 'name': identity + '@example.com', 'priority': index})
         hub.atomic_write(self.root / 'accounts.json', json.dumps({'version': 1, 'accounts': accounts}).encode())
+        self.codex = self.root / 'codex'
+        self.set_codex_version('9.8.7')
+        hub.atomic_write(self.root / 'settings.json', json.dumps({'version': 1, 'codex': str(self.codex)}).encode())
         self.config = pools.load_config(self.root)
         self.config['pools'][0]['members'] = self.ids[:]
         self.config['pools'][1]['members'] = [self.ids[1]]
@@ -70,6 +73,12 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         for server in self.servers:
             await server.start_server()
         self.client = ClientSession()
+
+    def set_codex_version(self, version):
+        # A new file, as a real update would leave behind.
+        self.codex.unlink(missing_ok=True)
+        self.codex.write_text(f'#!/bin/sh\necho "codex-cli {version}"\n')
+        self.codex.chmod(0o755)
 
     async def asyncTearDown(self):
         await self.client.close()
@@ -256,7 +265,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                                           json={'model': 'gpt-image-1', 'prompt': 'A square'})
         await response.read()
         headers = self.upstream_headers[-1]
-        self.assertEqual(headers['User-Agent'], 'codex_cli_rs/0.177.0')
+        self.assertEqual(headers['User-Agent'], 'codex_cli_rs/9.8.7')
         self.assertEqual(headers['originator'], 'codex_cli_rs')
         self.assertEqual(headers['Accept'], 'application/json')
         self.assertIsNone(headers['OpenAI-Beta'])
@@ -344,6 +353,18 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('secret prompt', encoded)
         self.assertNotIn(self.config['pools'][1]['key'], encoded)
 
+    async def test_codex_version_follows_installed_cli(self):
+        self.assertEqual(self.service.user_agent(), 'codex_cli_rs/9.8.7')
+        self.set_codex_version('9.9.0')
+        self.assertEqual(self.service.codex_version(), '9.8.7')  # rechecked at most every 30s
+        self.service.version_checked = float('-inf')
+        self.assertEqual(self.service.codex_version(), '9.9.0')
+        self.codex.unlink()
+        self.service.version_checked = float('-inf')
+        self.assertEqual(self.service.codex_version(), '9.9.0')  # missing CLI keeps the last known version
+        fresh = PoolService(self.root)
+        self.assertEqual(fresh.codex_version(), pool_server.CODEX_CLI_VERSION)
+
     async def test_keys_isolate_pools_and_native_models(self):
         async with self.client.get(self.servers[1].make_url('/v1/models'), headers=self.headers(0)) as response:
             self.assertEqual(response.status, 401)
@@ -351,7 +372,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             data = await response.json()
             self.assertEqual(data['data'][0]['id'], 'native-test')
             self.assertEqual(data['models'][0]['context_window'], 100000)
-        self.assertEqual(self.model_requests, ['0.177.0'])
+        self.assertEqual(self.model_requests, ['9.8.7'])
         async with self.client.get(self.servers[0].make_url('/v1/models'), headers=self.headers(),
                                    params={'client_version': '0.167.0'}) as response:
             self.assertEqual(response.status, 200)

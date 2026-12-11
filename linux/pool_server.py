@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import subprocess
@@ -23,8 +24,9 @@ from pools import PoolError
 MAX_BODY = 64 * 1024 * 1024
 UPSTREAM = 'https://chatgpt.com/backend-api'
 TOKEN_URL = 'https://auth.openai.com/oauth/token'
+# Fallback only: the server reports the installed CLI's version (PoolService.codex_version).
 CODEX_CLI_VERSION = '0.177.0'
-CODEX_USER_AGENT = f'codex_cli_rs/{CODEX_CLI_VERSION}'
+CODEX_VERSION_RECHECK = 30
 
 
 def error_body(error):
@@ -82,6 +84,35 @@ class PoolService:
         self.tasks = set()
         self.started_at = time.time()
         self.listeners, self.network_errors = [], []
+        self.version, self.version_key, self.version_checked = CODEX_CLI_VERSION, None, float('-inf')
+
+    def codex_version(self):
+        """Version of the Codex CLI the hub launches; follows `codex update` without a restart."""
+        now = time.monotonic()
+        if now < self.version_checked + CODEX_VERSION_RECHECK:
+            return self.version
+        self.version_checked = now
+        try:
+            path = self.root / 'settings.json'
+            settings = json.loads(hub.read_file(path)) if path.exists() else {}
+            executable = os.path.realpath(hub.codex_path({'codex': settings.get('codex') or 'codex'}))
+            # Standalone updates repoint a symlink; npm rewrites the file. Either changes this key.
+            key = (executable, os.stat(executable).st_mtime_ns)
+        except (OSError, ValueError, AttributeError):
+            return self.version
+        if key != self.version_key:
+            try:
+                output = subprocess.run([executable, '--version'], stdin=subprocess.DEVNULL,
+                                        capture_output=True, text=True, timeout=10).stdout
+            except (OSError, subprocess.SubprocessError):
+                output = ''
+            match = re.search(r'\d+\.\d+\.\d+[\w.-]*', output)
+            if match:
+                self.version, self.version_key = match.group(), key
+        return self.version
+
+    def user_agent(self):
+        return f'codex_cli_rs/{self.codex_version()}'
 
     def ensure_pool_runtime(self):
         n = len(self.config['pools'])
@@ -143,7 +174,7 @@ class PoolService:
                     'ChatGPT-Account-Id': tokens['account_id']}
 
     async def headers(self, identity, incoming=None):
-        headers = {'User-Agent': CODEX_USER_AGENT, 'originator': 'codex_cli_rs',
+        headers = {'User-Agent': self.user_agent(), 'originator': 'codex_cli_rs',
                    'Accept': 'text/event-stream', 'Content-Type': 'application/json',
                    'OpenAI-Beta': 'responses=experimental'}
         for key, value in (incoming or {}).items():
@@ -156,7 +187,7 @@ class PoolService:
     async def image_headers(self, identity, incoming=None):
         headers = await self.headers(identity, incoming)
         headers['Accept'] = 'application/json'
-        headers['User-Agent'] = CODEX_USER_AGENT
+        headers['User-Agent'] = self.user_agent()
         headers['originator'] = 'codex_cli_rs'
         headers.pop('OpenAI-Beta', None)
         return headers
@@ -398,7 +429,7 @@ class PoolService:
             return web.json_response({'status': 'ok', 'pool': f'pool-{index+1}', 'pid': os.getpid()})
         if path == '/models' and request.method == 'GET':
             identity = await self.select(index)
-            version = request.query.get('client_version', CODEX_CLI_VERSION)
+            version = request.query.get('client_version', self.codex_version())
             async with self.client.get(self.upstream + '/codex/models', params={'client_version': version}, headers=await self.headers(identity, request.headers), allow_redirects=False) as upstream:
                 if upstream.status != 200:
                     raise PoolError(upstream.status, 'models_unavailable', 'Account model catalog could not be loaded.')
