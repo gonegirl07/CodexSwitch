@@ -985,6 +985,17 @@ class Application:
         # Let bounded diagnostic workers finish cleanup if the window closes mid-request.
         threading.Thread(target=run, daemon=False).start()
 
+    def update_codex(self):
+        try:
+            executable = hub.codex_path(self.store.settings)
+        except ValueError:
+            return
+        def updated(versions):
+            if versions and versions[0] != versions[1]:
+                self.status.set(f'Codex CLI updated: {versions[0]} → {versions[1]}')
+        self.background(lambda: hub.update_codex(executable, self.store.settings, self.store.root), updated,
+                        lambda error: self.status.set(f'Codex CLI auto-update skipped: {error}'))
+
     def show_background_error(self, error):
         messagebox.showerror('Codex CLI Hub', error, parent=self.window)
 
@@ -1346,7 +1357,9 @@ def main():
         window.destroy()
         return 1
     try:
-        Application(window, store)
+        app = Application(window, store)
+        # Accounts use their own CODEX_HOME, which hides the CLI's built-in auto-update.
+        window.after(5000, app.update_codex)
         window.mainloop()
     finally:
         store.close()

@@ -580,6 +580,42 @@ def codex_path(settings):
     return executable
 
 
+CODEX_UPDATE_INTERVAL = 86400
+
+
+def codex_version(executable, env):
+    result = subprocess.run([executable, '--version'], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=30)
+    return result.stdout.strip()
+
+
+def update_codex(executable, settings, root, now=None):
+    """Run `codex update` at most once a day.
+
+    Codex only auto-updates a standalone install when CODEX_HOME holds its packages;
+    accounts run with their own CODEX_HOME, so the CLI never updates itself from here.
+    Returns (old, new) versions when the update ran, otherwise None.
+    """
+    now = time.time() if now is None else now
+    stamp = ordinary(Path(root) / 'codex-update-checked')
+    try:
+        if now - stamp.stat().st_mtime < CODEX_UPDATE_INTERVAL:
+            return None
+    except FileNotFoundError:
+        pass
+    # Stamp first: an offline or failing update must not retry on every launch.
+    atomic_write(stamp, b'')
+    os.utime(stamp, (now, now))
+    env = isolated_env(settings['default_home'])
+    old = codex_version(executable, env)
+    result = subprocess.run([executable, 'update'], env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=300)
+    if result.returncode:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        raise RuntimeError(f"codex update failed: {lines[-1] if lines else result.returncode}")
+    return old, codex_version(executable, env)
+
+
 def projects(sessions):
     paths, skipped = set(), 0
     for directory, dirs, files in os.walk(sessions, followlinks=False):

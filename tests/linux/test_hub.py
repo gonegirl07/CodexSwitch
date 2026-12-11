@@ -322,5 +322,37 @@ class HubTests(unittest.TestCase):
             self.assertTrue(args[3].endswith('.command'))
 
 
+class CodexUpdateTests(unittest.TestCase):
+    def fake_codex(self, folder, update_exit=0):
+        # Logs CODEX_HOME per call; `update` bumps the reported version.
+        executable = folder / 'codex'
+        executable.write_text(f"""#!/bin/sh
+echo "$CODEX_HOME $*" >> "{folder}/calls"
+if [ "$1" = update ]; then echo 0.2.0 > "{folder}/version"; echo failed >&2; exit {update_exit}; fi
+cat "{folder}/version" 2>/dev/null || echo 0.1.0
+""")
+        executable.chmod(0o755)
+        return str(executable)
+
+    def test_update_runs_once_a_day_in_default_home(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            executable = self.fake_codex(folder)
+            settings = {'default_home': str(folder / 'home')}
+            self.assertEqual(hub.update_codex(executable, settings, folder, now=1000), ('0.1.0', '0.2.0'))
+            self.assertIn(f"{folder / 'home'} update", (folder / 'calls').read_text())
+            self.assertIsNone(hub.update_codex(executable, settings, folder, now=1000 + 3600))
+            self.assertEqual(hub.update_codex(executable, settings, folder, now=1000 + 86400), ('0.2.0', '0.2.0'))
+
+    def test_failed_update_waits_a_day_before_retrying(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            executable = self.fake_codex(folder, update_exit=1)
+            settings = {'default_home': str(folder)}
+            with self.assertRaisesRegex(RuntimeError, 'failed'):
+                hub.update_codex(executable, settings, folder, now=1000)
+            self.assertIsNone(hub.update_codex(executable, settings, folder, now=2000))
+
+
 if __name__ == '__main__':
     unittest.main()
