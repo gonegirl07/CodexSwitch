@@ -43,6 +43,7 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.image_completed = False
         self.single_window_seconds = {}
         self.missing_content_type = False
+        self.overloads = 0
         self.release_response = None
         self.release_headers = None
         self.ws_error = None
@@ -151,7 +152,14 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         await response.prepare(request)
         if self.release_response:
             await self.release_response.wait()
-        if self.fail_stream:
+        if self.overloads:
+            # chatgpt.com reports transient overload inside a 200 SSE stream, before any output.
+            self.overloads -= 1
+            error = {'type': 'service_unavailable_error', 'code': 'server_is_overloaded', 'message': 'Our servers are currently overloaded.'}
+            for event in [{'type': 'response.created', 'response': {'id': 'busy'}}, {'type': 'response.in_progress', 'response': {'id': 'busy'}},
+                          {'type': 'error', 'error': error}, {'type': 'response.failed', 'response': {'id': 'busy', 'error': error}}]:
+                await response.write(('data: '+json.dumps(event)+'\n\n').encode())
+        elif self.fail_stream:
             await response.write(b'data: {"type":"response.output_text.delta","delta":"partial"}\n\n')
             await response.write(b'data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}\n\n')
         else:
@@ -458,6 +466,34 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         async with await self.post(stream=True) as response:
             self.assertIn('partial', await response.text())
         self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.service.inflight_by_pool, {'0': {}, '1': {}})
+
+    async def test_overload_before_output_is_retried_unseen(self):
+        self.overloads = 2
+        async with await self.post(stream=True) as response:
+            self.assertEqual(response.status, 200)
+            text = await response.text()
+        self.assertIn('response.completed', text)
+        self.assertNotIn('overloaded', text)
+        self.assertNotIn('busy', text)
+        self.assertEqual(len(self.calls), 3)
+        self.overloads = 1
+        async with await self.post() as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual((await response.json())['status'], 'completed')
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(self.service.inflight_by_pool, {'0': {}, '1': {}})
+
+    async def test_persistent_overload_forwards_upstream_error_only(self):
+        self.overloads = 10
+        async with await self.post(stream=True) as response:
+            self.assertEqual(response.status, 200)
+            text = await response.text()
+        self.assertIn('server_is_overloaded', text)
+        self.assertIn('response.failed', text)
+        self.assertNotIn('incomplete_stream', text)
+        self.assertEqual(text.count('response.created'), 1)
+        self.assertEqual(len(self.calls), 3)
         self.assertEqual(self.service.inflight_by_pool, {'0': {}, '1': {}})
 
     def _invalidate_login(self, identity):

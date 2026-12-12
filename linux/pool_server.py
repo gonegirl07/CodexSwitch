@@ -27,6 +27,24 @@ TOKEN_URL = 'https://auth.openai.com/oauth/token'
 # Fallback only: the server reports the installed CLI's version (PoolService.codex_version).
 CODEX_CLI_VERSION = '0.177.3'
 CODEX_VERSION_RECHECK = 30
+OVERLOAD_RETRIES = 2
+# Events the backend sends before any model output; held back so an overloaded
+# attempt can be retried without the client having seen anything.
+PREAMBLE_EVENTS = ('response.created', 'response.in_progress', 'response.metadata', 'metadata')
+
+
+class UpstreamOverloaded(Exception):
+    """Upstream reported overload before any output; the request is safe to resend."""
+
+    def __init__(self, downstream):
+        super().__init__('server_is_overloaded')
+        self.downstream = downstream  # client stream already opened, if any
+
+
+def overloaded(event):
+    error = event.get('error') or (event.get('response') or {}).get('error') or {}
+    return isinstance(error, dict) and (error.get('code') == 'server_is_overloaded'
+                                        or error.get('type') == 'service_unavailable_error')
 
 
 def error_body(error):
@@ -544,7 +562,40 @@ class PoolService:
                 body.pop('max_output_tokens')
                 ignored.append('max_output_tokens')
         self.record_request_diagnostics(index, path, body)
-        pinned, excluded = self.pinned(index, body), set()
+        pinned, downstream = self.pinned(index, body), None
+        for attempt in range(OVERLOAD_RETRIES + 1):
+            try:
+                response = await self._responses_attempt(index, request, path, body, adapter, activity, stream, compact,
+                                                         ignored, image_diagnostics, pinned, downstream,
+                                                         retry=attempt < OVERLOAD_RETRIES)
+            except UpstreamOverloaded as overload:
+                downstream = overload.downstream
+                await asyncio.sleep(0.5 * (attempt + 1))
+                continue
+            except (PoolError, ClientError, asyncio.TimeoutError) as error:
+                # A retry can fail before streaming after the client already got SSE headers.
+                if not downstream:
+                    raise
+                message = error if isinstance(error, PoolError) else PoolError(502, 'upstream_interrupted', 'Upstream stream interrupted; request was not replayed.')
+                await downstream.write(('data: ' + json.dumps({'type': 'error', **error_body(message)}) + '\n\n').encode())
+                await downstream.write_eof()
+                return downstream
+            if downstream and response is not downstream:
+                # Upstream rejected the retry with a JSON error after SSE headers were sent.
+                try:
+                    rejected = json.loads(response.body)
+                except (TypeError, ValueError):
+                    rejected = {}
+                event = {'type': 'error', **rejected} if isinstance(rejected, dict) and 'error' in rejected else \
+                    {'type': 'error', **error_body(PoolError(response.status, 'upstream_error', f'Upstream rejected request (HTTP {response.status}).'))}
+                await downstream.write(('data: ' + json.dumps(event) + '\n\n').encode())
+                await downstream.write_eof()
+                return downstream
+            return response
+
+    async def _responses_attempt(self, index, request, path, body, adapter, activity, stream, compact,
+                                 ignored, image_diagnostics, pinned, downstream, retry):
+        excluded = set()
         while True:
             identity = await self.select(index, excluded, pinned)
             activity.callback(self.track_request, index, identity, -1)
@@ -574,7 +625,6 @@ class PoolService:
                     error = error_body(PoolError(status, 'upstream_error', f'Upstream rejected request (HTTP {status}).'))
                 return web.json_response(error, status=status)
             break
-        downstream = None
         try:
             # Native Responses requests above always ask for SSE. Some gateways
             # omit Content-Type entirely; only an explicit JSON type overrides it.
@@ -582,14 +632,32 @@ class PoolService:
                 data = json.loads(await read_limited(upstream))
                 self.finish_image_diagnostics(image_diagnostics, data, upstream.status)
                 return web.json_response(data, status=upstream.status)
-            completed, output_items, output_size = None, {}, 0
-            if stream:
+            completed, failed, started, held, output_items, output_size = None, False, False, [], {}, 0
+            if stream and not downstream:
                 response_headers = {'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'}
                 if ignored:
                     response_headers['X-Hub-Ignored-Parameters'] = ','.join(ignored)
                 downstream = web.StreamResponse(headers=response_headers)
                 await downstream.prepare(request)
+
+            async def flush():
+                # Preamble events are held so an overloaded attempt can be retried unseen.
+                for held_frame, held_event in held:
+                    if adapter:
+                        for output in adapter.event(held_event):
+                            await downstream.write(output)
+                    else:
+                        await downstream.write(held_frame)
+                held.clear()
+
             async for frame, event in sse_events(upstream):
+                kind = event.get('type') if event else None
+                if kind in ('response.failed', 'error'):
+                    if retry and not started and overloaded(event):
+                        raise UpstreamOverloaded(downstream)
+                    failed = True
+                if kind and kind not in PREAMBLE_EVENTS:
+                    started = True
                 self.record_event(index, identity, event)
                 if image_diagnostics and event and event.get('type'):
                     image_diagnostics['response_event_types'].append(event['type'])
@@ -607,12 +675,17 @@ class PoolService:
                         event = dict(event, response=completed)
                 if event and event.get('type') in ('response.failed', 'error') and not stream:
                     raise PoolError(502, 'response_failed', 'Upstream response failed; request was not replayed.')
-                if downstream:
-                    if adapter:
-                        for output in adapter.event(event):
-                            await downstream.write(output)
-                    else:
-                        await downstream.write(frame)
+                if stream:
+                    held.append((frame, event))
+                    if started:
+                        await flush()
+            if stream:
+                await flush()
+            if not completed and failed and stream:
+                # The upstream failure was already forwarded; a second synthetic error only hides it.
+                self.finish_image_diagnostics(image_diagnostics, status=upstream.status)
+                await downstream.write_eof()
+                return downstream
             if not completed:
                 raise PoolError(502, 'incomplete_stream', 'Upstream ended without a completed response; request was not replayed.')
             if downstream:
@@ -629,6 +702,7 @@ class PoolService:
         except (PoolError, ClientError, asyncio.TimeoutError) as error:
             if not downstream:
                 raise
+            await flush()
             message = error if isinstance(error, PoolError) else PoolError(502, 'upstream_interrupted', 'Upstream stream interrupted; request was not replayed.')
             event = {'type': 'error', **error_body(message)}
             await downstream.write(('data: ' + json.dumps(event) + '\n\n').encode())
