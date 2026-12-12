@@ -200,7 +200,7 @@ account và backend; không cam kết mọi account chạy được mọi model.
 
 `GET /v1/models` mặc định dùng `client_version` bằng phiên bản Codex CLI đang cài
 (đọc từ `codex --version`, tự theo khi Codex update, không cần restart API; nếu
-không đọc được thì dùng 0.177.0). User-Agent gửi lên cũng theo phiên bản này.
+không đọc được thì dùng 0.177.3). User-Agent gửi lên cũng theo phiên bản này.
 Catalog có thể trả về `gpt-6-sol` (GPT-6-Sol) và `gpt-6.1-sol` (GPT-6.1-Sol) trên account được cấp quyền.
 Nếu client gửi `client_version`, pool giữ nguyên giá trị đó; phiên bản cũ có thể
 nhận danh sách ngắn hơn. Sau khi cập nhật mã server, restart API và làm mới danh

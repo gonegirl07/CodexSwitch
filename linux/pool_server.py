@@ -25,7 +25,7 @@ MAX_BODY = 64 * 1024 * 1024
 UPSTREAM = 'https://chatgpt.com/backend-api'
 TOKEN_URL = 'https://auth.openai.com/oauth/token'
 # Fallback only: the server reports the installed CLI's version (PoolService.codex_version).
-CODEX_CLI_VERSION = '0.177.0'
+CODEX_CLI_VERSION = '0.177.3'
 CODEX_VERSION_RECHECK = 30
 
 

@@ -18,7 +18,7 @@ jobs:
           node-version: '22'
       - name: Install verified CLI version
         shell: pwsh
-        run: npm install --global @openai/codex@0.177.0
+        run: npm install --global @openai/codex@0.177.3
       - name: Build and test
         shell: pwsh
         run: ./scripts/build.ps1 -SkipPublish
