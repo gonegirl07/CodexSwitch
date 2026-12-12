@@ -30,7 +30,13 @@ CODEX_VERSION_RECHECK = 30
 OVERLOAD_RETRIES = 2
 # Events the backend sends before any model output; held back so an overloaded
 # attempt can be retried without the client having seen anything.
-PREAMBLE_EVENTS = ('response.created', 'response.in_progress', 'response.metadata', 'metadata')
+PREAMBLE_EVENTS = ('response.created', 'response.in_progress', 'response.queued', 'response.metadata', 'metadata')
+TERMINAL_EVENTS = ('response.completed', 'response.done', 'response.failed', 'response.incomplete')
+
+
+def preamble(kind):
+    # codex.rate_limits / codex.metadata / responsesapi.* are bookkeeping, not model output.
+    return kind in PREAMBLE_EVENTS or kind.startswith(('codex.', 'responsesapi.'))
 
 
 class UpstreamOverloaded(Exception):
@@ -656,7 +662,7 @@ class PoolService:
                     if retry and not started and overloaded(event):
                         raise UpstreamOverloaded(downstream)
                     failed = True
-                if kind and kind not in PREAMBLE_EVENTS:
+                if kind and not preamble(kind):
                     started = True
                 self.record_event(index, identity, event)
                 if image_diagnostics and event and event.get('type'):
@@ -725,83 +731,46 @@ class PoolService:
                 if not isinstance(body, dict) or body.get('type') != 'response.create':
                     raise PoolError(400, 'invalid_request', 'Expected response.create.')
                 pinned = self.pinned(index, body)
-                excluded = set()
-                try:
-                    while True:
-                        selected = await self.select(index, excluded, pinned=pinned)
-                        if identity != selected or upstream is None or upstream.closed:
-                            if upstream:
-                                await upstream.close()
-                            identity = selected
-                            headers = await self.headers(identity, request.headers)
-                            headers['OpenAI-Beta'] = request.headers.get('OpenAI-Beta', 'responses_websockets=2026-02-06')
-                            try:
-                                upstream = await self.client.ws_connect(self.upstream + '/codex' + path, headers=headers, max_msg_size=MAX_BODY, heartbeat=30)
-                            except WSServerHandshakeError as error:
-                                if error.status == 429:
-                                    self.mark_limited(identity, error.headers)
-                                    excluded.add(identity)
-                                    continue
-                                raise
-                        break
-                except PoolError as error:
-                    if error.code != 'login_required':
-                        raise
-                    if upstream:
-                        await upstream.close()
-                        upstream = None
-                    if not downstream.closed:
-                        await downstream.send_json({'type': 'error', **error_body(error)})
-                    continue
                 body = dict(body, store=False)
                 body.setdefault('instructions', 'You are a helpful assistant.')
-                await upstream.send_json(body)
-                self.track_request(index, identity, 1)
-                try:
-                    output_started = False
-                    while True:
-                        next_upstream = asyncio.create_task(upstream.receive(timeout=300))
-                        next_client = asyncio.create_task(downstream.receive())
-                        try:
-                            done, _ = await asyncio.wait({next_upstream, next_client}, return_when=asyncio.FIRST_COMPLETED)
-                            if next_client in done:
-                                client_message = next_client.result()
-                                if client_message.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
-                                    return downstream
-                                raise PoolError(409, 'response_in_progress', 'Wait for the current response before sending another response.create.')
-                            event_message = next_upstream.result()
-                        finally:
-                            for task in (next_upstream, next_client):
-                                if not task.done():
-                                    task.cancel()
-                            await asyncio.gather(next_upstream, next_client, return_exceptions=True)
-                        if event_message.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
-                            raise PoolError(502, 'upstream_interrupted', 'Upstream WebSocket closed; request was not replayed.')
-                        if event_message.type == WSMsgType.BINARY:
-                            output_started = True
-                            await downstream.send_bytes(event_message.data)
-                            continue
-                        event = json.loads(event_message.data)
-                        self.record_event(index, identity, event)
-                        error = event.get('error') or {}
-                        if (not output_started and body.get('previous_response_id')
-                                and event.get('type') == 'error' and event.get('status') == 400
-                                and isinstance(error, dict) and not error.get('code')
-                                and error.get('type') == 'invalid_request_error'
-                                and error.get('message') == 'Invalid `previous_response_id`.'):
-                            # Codex retries the full logical request for this code.
-                            # Never strip the reference: input may only be a delta.
-                            event['error'] = dict(error, code='previous_response_not_found',
-                                                  param='previous_response_id')
-                            await downstream.send_json(event)
-                            return downstream
-                        await downstream.send_str(event_message.data)
-                        if event.get('type') in ('response.completed', 'response.done', 'response.failed', 'response.incomplete', 'error'):
+                for attempt in range(OVERLOAD_RETRIES + 1):
+                    excluded = set()
+                    try:
+                        while True:
+                            selected = await self.select(index, excluded, pinned=pinned)
+                            if identity != selected or upstream is None or upstream.closed:
+                                if upstream:
+                                    await upstream.close()
+                                identity = selected
+                                headers = await self.headers(identity, request.headers)
+                                headers['OpenAI-Beta'] = request.headers.get('OpenAI-Beta', 'responses_websockets=2026-02-06')
+                                try:
+                                    upstream = await self.client.ws_connect(self.upstream + '/codex' + path, headers=headers, max_msg_size=MAX_BODY, heartbeat=30)
+                                except WSServerHandshakeError as error:
+                                    if error.status == 429:
+                                        self.mark_limited(identity, error.headers)
+                                        excluded.add(identity)
+                                        continue
+                                    raise
                             break
-                        if event.get('type') not in ('response.created', 'response.in_progress', 'response.queued'):
-                            output_started = True
-                finally:
-                    self.track_request(index, identity, -1)
+                    except PoolError as error:
+                        if error.code != 'login_required':
+                            raise
+                        if upstream:
+                            await upstream.close()
+                            upstream = None
+                        if not downstream.closed:
+                            await downstream.send_json({'type': 'error', **error_body(error)})
+                        break
+                    await upstream.send_json(body)
+                    outcome = await self.websocket_attempt(index, identity, body, upstream, downstream,
+                                                           retry=attempt < OVERLOAD_RETRIES)
+                    if outcome == 'exit':
+                        return downstream
+                    if outcome == 'retry':
+                        await asyncio.sleep(0.5 * (attempt + 1))
+                        continue
+                    break
         except (PoolError, ClientError, OSError, ValueError, asyncio.TimeoutError) as error:
             problem = error if isinstance(error, PoolError) else PoolError(502, 'websocket_failed', 'WebSocket failed; reconnect with full input to retry.')
             if not downstream.closed:
@@ -811,6 +780,81 @@ class PoolService:
                 await upstream.close()
             await downstream.close()
         return downstream
+
+    async def websocket_attempt(self, index, identity, body, upstream, downstream, retry):
+        """Relay one response.create: 'done', 'exit' (stop serving this socket), or 'retry'
+        (overloaded before any output; the client has seen nothing of this attempt)."""
+        self.track_request(index, identity, 1)
+        held, output_started, received = [], False, False
+
+        async def flush():
+            for frame in held:
+                await (downstream.send_bytes(frame) if isinstance(frame, bytes) else downstream.send_str(frame))
+            held.clear()
+
+        try:
+            while True:
+                next_upstream = asyncio.create_task(upstream.receive(timeout=300))
+                next_client = asyncio.create_task(downstream.receive())
+                try:
+                    done, _ = await asyncio.wait({next_upstream, next_client}, return_when=asyncio.FIRST_COMPLETED)
+                    if next_client in done:
+                        client_message = next_client.result()
+                        if client_message.type in (WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.ERROR):
+                            return 'exit'
+                        raise PoolError(409, 'response_in_progress', 'Wait for the current response before sending another response.create.')
+                    event_message = next_upstream.result()
+                finally:
+                    for task in (next_upstream, next_client):
+                        if not task.done():
+                            task.cancel()
+                    await asyncio.gather(next_upstream, next_client, return_exceptions=True)
+                if event_message.type not in (WSMsgType.TEXT, WSMsgType.BINARY):
+                    if retry and not received:
+                        # Closed before answering (e.g. idle or after a failed turn): nothing ran, resend.
+                        await upstream.close()
+                        return 'retry'
+                    raise PoolError(502, 'upstream_interrupted', 'Upstream WebSocket closed; request was not replayed.')
+                received = True
+                if event_message.type == WSMsgType.BINARY:
+                    output_started = True
+                    held.append(event_message.data)
+                    await flush()
+                    continue
+                event = json.loads(event_message.data)
+                self.record_event(index, identity, event)
+                kind = str(event.get('type') or '')
+                error = event.get('error') or {}
+                if (not output_started and body.get('previous_response_id')
+                        and kind == 'error' and event.get('status') == 400
+                        and isinstance(error, dict) and not error.get('code')
+                        and error.get('type') == 'invalid_request_error'
+                        and error.get('message') == 'Invalid `previous_response_id`.'):
+                    # Codex retries the full logical request for this code.
+                    # Never strip the reference: input may only be a delta.
+                    event['error'] = dict(error, code='previous_response_not_found',
+                                          param='previous_response_id')
+                    await flush()
+                    await downstream.send_json(event)
+                    return 'exit'
+                failure = kind in ('error', 'response.failed')
+                if failure and retry and not output_started and overloaded(event):
+                    await upstream.close()  # the backend drops the socket after a failed turn
+                    return 'retry'
+                held.append(event_message.data)
+                if kind and not preamble(kind):
+                    output_started = True
+                if output_started or failure:
+                    await flush()
+                if failure:
+                    # The backend drops the socket after a failed turn and its trailing
+                    # response.failed would leak into the next one: reconnect instead.
+                    await upstream.close()
+                    return 'done'
+                if kind in TERMINAL_EVENTS:
+                    return 'done'
+        finally:
+            self.track_request(index, identity, -1)
 
 
 async def sync_listeners(runners, sites, policies, networks):

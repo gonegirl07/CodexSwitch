@@ -48,6 +48,8 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.release_headers = None
         self.ws_error = None
         self.ws_partial = False
+        self.ws_overloads = 0
+        self.ws_drops = 0
         accounts = []
         for index, identity in enumerate(self.ids):
             profile = self.root / 'profiles' / identity
@@ -116,10 +118,24 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
                 if body.get('previous_response_id') and body['previous_response_id'] != previous:
                     error = {'type': 'error', 'status': 400, 'error': {
                         'type': 'invalid_request_error', 'message': 'Invalid `previous_response_id`.'}}
+                if self.ws_drops:
+                    self.ws_drops -= 1
+                    await ws.close()
+                    break
+                if self.ws_overloads and not error:
+                    # Mirrors chatgpt.com: bookkeeping, error, then timing and response.failed trail it.
+                    self.ws_overloads -= 1
+                    overload = {'type': 'service_unavailable_error', 'code': 'server_is_overloaded', 'message': 'Our servers are currently overloaded.'}
+                    for event in [{'type': 'codex.rate_limits'}, {'type': 'response.created', 'response': {'id': 'busy'}},
+                                  {'type': 'error', 'error': overload}, {'type': 'responsesapi.websocket_timing'},
+                                  {'type': 'response.failed', 'response': {'id': 'busy', 'error': overload}}]:
+                        await ws.send_json(event)
+                    continue
                 if error:
                     if self.ws_partial:
                         await ws.send_json({'type': 'response.output_text.delta', 'delta': 'partial'})
                     await ws.send_json(error)
+                    await ws.send_json({'type': 'response.failed', 'response': {'id': 'failed', 'error': error.get('error')}})
                     continue
                 if self.release_response:
                     await self.release_response.wait()
@@ -609,6 +625,39 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 4)
         self.assertEqual(self.calls[2][1]['previous_response_id'], reference)
         self.assertEqual(self.calls[3][1]['input'], full)
+        self.assertEqual(self.service.inflight_by_pool, {'0': {}, '1': {}})
+
+    async def test_websocket_overload_before_output_is_retried_unseen(self):
+        self.ws_overloads = 2
+        async with self.client.ws_connect(self.servers[0].make_url('/v1/responses'), headers=self.headers()) as ws:
+            await ws.send_json({'type': 'response.create', 'model': 'native-test', 'input': []})
+            self.assertEqual((await ws.receive_json(timeout=5))['type'], 'response.completed')
+            self.assertEqual(len(self.calls), 3)
+            await ws.send_json({'type': 'response.create', 'model': 'native-test', 'input': []})
+            self.assertEqual((await ws.receive_json(timeout=5))['type'], 'response.completed')
+        self.assertEqual(len(self.calls), 4)
+        self.assertEqual(self.service.inflight_by_pool, {'0': {}, '1': {}})
+
+    async def test_websocket_persistent_overload_does_not_leak_into_next_request(self):
+        self.ws_overloads = OVERLOAD_ATTEMPTS = pool_server.OVERLOAD_RETRIES + 1
+        async with self.client.ws_connect(self.servers[0].make_url('/v1/responses'), headers=self.headers()) as ws:
+            await ws.send_json({'type': 'response.create', 'model': 'native-test', 'input': []})
+            kinds = []
+            while not kinds or kinds[-1] != 'error':
+                kinds.append((await ws.receive_json(timeout=5))['type'])
+            self.assertEqual(kinds, ['codex.rate_limits', 'response.created', 'error'])
+            self.assertEqual(len(self.calls), OVERLOAD_ATTEMPTS)
+            # The trailing response.failed of the overloaded attempt must not reach this request.
+            await ws.send_json({'type': 'response.create', 'model': 'native-test', 'input': []})
+            self.assertEqual((await ws.receive_json(timeout=5))['type'], 'response.completed')
+        self.assertEqual(self.service.inflight_by_pool, {'0': {}, '1': {}})
+
+    async def test_websocket_upstream_close_before_answer_is_resent(self):
+        self.ws_drops = 1
+        async with self.client.ws_connect(self.servers[0].make_url('/v1/responses'), headers=self.headers()) as ws:
+            await ws.send_json({'type': 'response.create', 'model': 'native-test', 'input': []})
+            self.assertEqual((await ws.receive_json(timeout=5))['type'], 'response.completed')
+        self.assertEqual(len(self.calls), 2)
         self.assertEqual(self.service.inflight_by_pool, {'0': {}, '1': {}})
 
     async def test_websocket_unrelated_invalid_request_is_unchanged(self):
